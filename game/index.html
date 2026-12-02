@@ -225,20 +225,26 @@ setInterval(function () { AudioSys.tick(); }, 90);
 // ---------- error + perf telemetry (for QA evidence; never fabricated) ----------
 var errorLog = [];
 window.addEventListener('error', function (e) { errorLog.push(String(e.message || e.error)); });
-var frameTimes = []; // ms, rolling window
+// Genuine rolling 60 s window by timestamp (fixed 2 Dec 2026): the old code kept a
+// fixed 3,600-frame count and assumed 60 FPS (durationSec = frames / 60), so on a
+// starved renderer it reported durationSec 25 after 62 s of wall time. Every sample
+// now carries its rAF timestamp; samples older than 60,000 ms are pruned, so
+// durationSec is the real time span covered (<= 60) whatever the frame rate.
+var frameSamples = []; // { t: rAF timestamp (ms), ms: frame delta (ms) }
 var fpsStats = { frames: 0, median: 0, p95: 0, stutters: 0, min: 0, max: 0, durationSec: 0, lowFpsDrops: 0 };
-function recordFrame(ms) {
-  frameTimes.push(ms);
-  if (frameTimes.length > 3600) frameTimes.shift();
-  fpsStats.frames++;
+function recordFrame(ms, now) {
+  frameSamples.push({ t: now, ms: ms });
+  var cutoff = now - 60000;
+  while (frameSamples.length && frameSamples[0].t < cutoff) frameSamples.shift();
+  fpsStats.frames++; // cumulative frames since load (unchanged meaning)
   if (fpsStats.frames % 30 !== 0) return; // recompute stats 2x/sec, not every frame
-  var sorted = frameTimes.slice().sort(function (a, b) { return a - b; });
-  fpsStats.median = sorted.length ? +(1000 / sorted[Math.floor(sorted.length / 2)]).toFixed(1) : 0;
-  fpsStats.p95 = sorted.length ? +(1000 / sorted[Math.floor(sorted.length * 0.05)]).toFixed(1) : 0;
-  fpsStats.min = sorted.length ? +(1000 / sorted[sorted.length - 1]).toFixed(1) : 0;
-  fpsStats.max = sorted.length ? +(1000 / sorted[0]).toFixed(1) : 0;
-  fpsStats.stutters = frameTimes.filter(function (t) { return t > 50; }).length;
-  fpsStats.durationSec = +(frameTimes.length / 60).toFixed(1);
+  var deltas = frameSamples.map(function (s) { return s.ms; }).sort(function (a, b) { return a - b; });
+  fpsStats.median = deltas.length ? +(1000 / deltas[Math.floor(deltas.length / 2)]).toFixed(1) : 0;
+  fpsStats.p95 = deltas.length ? +(1000 / deltas[Math.floor(deltas.length * 0.05)]).toFixed(1) : 0;
+  fpsStats.min = deltas.length ? +(1000 / deltas[deltas.length - 1]).toFixed(1) : 0;
+  fpsStats.max = deltas.length ? +(1000 / deltas[0]).toFixed(1) : 0;
+  fpsStats.stutters = frameSamples.filter(function (s) { return s.ms > 50; }).length;
+  fpsStats.durationSec = frameSamples.length > 1 ? +((frameSamples[frameSamples.length - 1].t - frameSamples[0].t) / 1000).toFixed(1) : 0;
 }
 window.__paperstorm = {
   get state() { return G.state; }, get score() { return G.score; }, get wave() { return G.wave; },
@@ -691,7 +697,7 @@ function frame(ts) {
   var rawDt = lastT ? (now - lastT) / 1000 : 0.016;
   lastT = now;
   var dt = Math.min(rawDt, 0.05); // clamped dt
-  if (rawDt > 0) recordFrame(rawDt * 1000);
+  if (rawDt > 0) recordFrame(rawDt * 1000, now);
 
   // FPS auto step-down (Low/Medium/High, live, no reload)
   if (G.state === 'play' && !G.shotMode) {

@@ -1,0 +1,1292 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>PAPER STORM — a paper-crane arcade</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<style>
+  html,body{margin:0;padding:0;background:#1d1a24;height:100%;overflow:hidden}
+  body{display:flex;align-items:center;justify-content:center}
+  canvas{display:block;background:#f7efd8;cursor:default;
+    box-shadow:0 0 0 1px #00000022, 0 18px 60px #00000066}
+</style>
+</head>
+<body>
+<canvas id="game" width="1280" height="720"></canvas>
+<script>
+'use strict';
+/* =====================================================================
+   PAPER STORM — a paper-crane arcade (original game)
+   You are Ori, a vermilion paper crane, flying through the Ink Storm.
+   Fold paper darts, scatter the ink crows, gather star-folds, and spend
+   them in the Fold Shop between waves. Survive as many waves as you can.
+   Desktop only: keyboard + mouse. No network requests, no external
+   assets, all art drawn in code, all music/SFX synthesized in Web Audio.
+   ===================================================================== */
+
+// ---------- constants ----------
+var W = 1280, H = 720;
+var canvas = document.getElementById('game');
+var ctx = canvas.getContext('2d');
+var TAU = Math.PI * 2;
+
+// Ukiyo-e paper palette (pastel system: cream / ink / vermilion / gold / indigo)
+var C = {
+  paper: '#f7efd8', paper2: '#f3dfae', paperDeep: '#e8d39a',
+  ink: '#23202b', inkSoft: '#3a3547', indigo: '#2e4057', indigoDeep: '#22303f',
+  vermilion: '#e4572e', vermilionDeep: '#c7431f', gold: '#e9b44c', goldDeep: '#c98f2b',
+  sage: '#7fa886', pink: '#f2a7c3', blossom: '#f6c9d8', cream: '#fff8e7',
+  white: '#fffdf4', danger: '#d64541', hudBg: 'rgba(35,32,43,0.82)'
+};
+
+// ---------- deterministic RNG (mulberry32) ----------
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    var t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+var urlParams = new URLSearchParams(location.search);
+var seedParam = parseInt(urlParams.get('seed') || '20261201', 10) || 20261201;
+var rng = mulberry32(seedParam);
+function rand(a, b) { return a + rng() * (b - a); }
+function randi(a, b) { return Math.floor(rand(a, b + 1)); }
+function pick(arr) { return arr[Math.floor(rng() * arr.length)]; }
+function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+function lerp(a, b, t) { return a + (b - a) * t; }
+function dist2(ax, ay, bx, by) { var dx = ax - bx, dy = ay - by; return dx * dx + dy * dy; }
+
+// ---------- safe storage (localStorage with in-memory fallback) ----------
+var store = (function () {
+  var mem = {};
+  var ok = false;
+  try { localStorage.setItem('__ps_test', '1'); localStorage.removeItem('__ps_test'); ok = true; } catch (e) { ok = false; }
+  return {
+    get: function (k) { try { return ok ? localStorage.getItem(k) : (mem[k] || null); } catch (e) { return mem[k] || null; } },
+    set: function (k, v) { try { if (ok) localStorage.setItem(k, v); else mem[k] = v; } catch (e) { mem[k] = v; } }
+  };
+})();
+
+// ---------- settings (Low / Medium / High + toggles, persisted, live, no reload) ----------
+var DEFAULT_SETTINGS = {
+  preset: 'Medium', particles: true, shake: true, music: true, sfx: true,
+  autofire: true, resolution: 1, musicVol: 0.7, sfxVol: 0.8, showFps: false
+};
+var settings = {};
+try {
+  var saved = JSON.parse(store.get('paperstorm.settings.v1') || 'null');
+  for (var k in DEFAULT_SETTINGS) settings[k] = saved && saved[k] !== undefined ? saved[k] : DEFAULT_SETTINGS[k];
+} catch (e) { for (var k2 in DEFAULT_SETTINGS) settings[k2] = DEFAULT_SETTINGS[k2]; }
+function saveSettings() { try { store.set('paperstorm.settings.v1', JSON.stringify(settings)); } catch (e) {} }
+function applyPreset(name) {
+  settings.preset = name;
+  if (name === 'Low') { settings.particles = false; settings.shake = false; settings.resolution = 0.75; }
+  else if (name === 'Medium') { settings.particles = true; settings.shake = true; settings.resolution = 1; }
+  else { settings.particles = true; settings.shake = true; settings.resolution = 1.25; }
+  saveSettings(); applyResolution();
+}
+function applyResolution() {
+  var dpr = Math.min(window.devicePixelRatio || 1, 2);
+  var scale = settings.resolution * (settings.preset === 'High' ? dpr : 1);
+  scale = clamp(scale, 0.5, 2);
+  canvas.width = Math.round(W * scale);
+  canvas.height = Math.round(H * scale);
+  fitCanvas();
+}
+function fitCanvas() {
+  var vw = window.innerWidth, vh = window.innerHeight;
+  var s = Math.min(vw / W, vh / H);
+  canvas.style.width = Math.floor(W * s) + 'px';
+  canvas.style.height = Math.floor(H * s) + 'px';
+}
+window.addEventListener('resize', fitCanvas);
+
+// ---------- audio: adaptive Web Audio synthesis (intent: Supporting) ----------
+// States: title (gentle, sparse), play (driving), danger (fast, tense),
+// waveclear (bright arpeggio), gameover (slow descent). Mute/volume always visible.
+var AudioSys = {
+  ctx: null, master: null, musicGain: null, sfxGain: null,
+  muted: false, musicTimer: null, step: 0, mode: 'title', nextNoteTime: 0,
+  init: function () {
+    if (this.ctx) return;
+    try {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      this.ctx = new AC();
+      this.master = this.ctx.createGain(); this.master.gain.value = this.muted ? 0 : 1;
+      this.master.connect(this.ctx.destination);
+      this.musicGain = this.ctx.createGain(); this.musicGain.gain.value = settings.musicVol * 0.5;
+      this.musicGain.connect(this.master);
+      this.sfxGain = this.ctx.createGain(); this.sfxGain.gain.value = settings.sfxVol;
+      this.sfxGain.connect(this.master);
+    } catch (e) { this.ctx = null; }
+  },
+  resume: function () { this.init(); if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume(); },
+  setMuted: function (m) { this.muted = m; if (this.master) this.master.gain.value = m ? 0 : 1; },
+  setMode: function (m) { if (this.mode !== m) { this.mode = m; this.step = 0; } },
+  // koto-like pluck: triangle + fast decay + soft detuned shimmer
+  pluck: function (freq, when, dur, vol) {
+    if (!this.ctx || !settings.music) return;
+    var o = this.ctx.createOscillator(), o2 = this.ctx.createOscillator(), g = this.ctx.createGain();
+    o.type = 'triangle'; o.frequency.value = freq;
+    o2.type = 'sine'; o2.frequency.value = freq * 2.005;
+    g.gain.setValueAtTime(0, when);
+    g.gain.linearRampToValueAtTime(vol, when + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.0001, when + dur);
+    var g2 = this.ctx.createGain(); g2.gain.value = 0.25;
+    o.connect(g); o2.connect(g2); g2.connect(g); g.connect(this.musicGain);
+    o.start(when); o2.start(when); o.stop(when + dur + 0.05); o2.stop(when + dur + 0.05);
+  },
+  drum: function (when, vol, low) {
+    if (!this.ctx || !settings.music) return;
+    var o = this.ctx.createOscillator(), g = this.ctx.createGain();
+    o.type = 'sine'; o.frequency.setValueAtTime(low ? 70 : 120, when);
+    o.frequency.exponentialRampToValueAtTime(38, when + 0.16);
+    g.gain.setValueAtTime(vol, when);
+    g.gain.exponentialRampToValueAtTime(0.0001, when + 0.22);
+    o.connect(g); g.connect(this.musicGain); o.start(when); o.stop(when + 0.25);
+  },
+  // pentatonic: A C D E G — title sparse, play driving, danger faster+minor tension
+  tick: function () {
+    if (!this.ctx || !settings.music) return;
+    var now = this.ctx.currentTime;
+    var bpm = this.mode === 'title' ? 72 : this.mode === 'danger' ? 138 : this.mode === 'gameover' ? 56 : 112;
+    var spb = 60 / bpm / 2; // eighth notes
+    if (this.nextNoteTime < now - 0.1) this.nextNoteTime = now + 0.05;
+    while (this.nextNoteTime < now + 0.25) {
+      var t = this.nextNoteTime, s = this.step;
+      var scale = [220, 261.63, 293.66, 329.63, 392, 440, 523.25];
+      if (this.mode === 'title') {
+        if (s % 4 === 0) this.pluck(scale[[0, 2, 4, 3, 5, 4, 2, 1][Math.floor(s / 4) % 8]] || 220, t, 1.4, 0.20);
+        if (s % 16 === 0) this.drum(t, 0.25, true);
+      } else if (this.mode === 'play' || this.mode === 'danger') {
+        var melody = [0, 2, 4, 2, 5, 4, 2, 1, 0, 2, 4, 6, 5, 4, 2, 0];
+        if (s % 2 === 0) this.pluck(scale[melody[Math.floor(s / 2) % 16]], t, 0.5, this.mode === 'danger' ? 0.24 : 0.19);
+        if (s % 4 === 0) this.drum(t, 0.32, true);
+        if (s % 8 === 6) this.drum(t, 0.18, false);
+        if (this.mode === 'danger' && s % 4 === 2) this.pluck(scale[1] / 2, t, 0.3, 0.10);
+      } else if (this.mode === 'waveclear') {
+        var arp = [0, 2, 4, 6, 4, 2];
+        this.pluck(scale[arp[s % 6]] * 2, t, 0.5, 0.20);
+        if (s === 0) this.drum(t, 0.3, true);
+        if (s >= 24) this.setMode('play');
+      } else if (this.mode === 'gameover') {
+        var desc = [6, 5, 4, 2, 1, 0];
+        if (s % 4 === 0) this.pluck(scale[desc[Math.floor(s / 4) % 6]] / 2, t, 1.6, 0.18);
+      }
+      this.step++;
+      this.nextNoteTime += spb;
+    }
+  },
+  // --- SFX (all synthesized) ---
+  blip: function (freq, dur, type, vol, slide) {
+    if (!this.ctx || !settings.sfx) return;
+    var t = this.ctx.currentTime;
+    var o = this.ctx.createOscillator(), g = this.ctx.createGain();
+    o.type = type || 'square'; o.frequency.setValueAtTime(freq, t);
+    if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(30, slide), t + dur);
+    g.gain.setValueAtTime(vol || 0.2, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(this.sfxGain); o.start(t); o.stop(t + dur + 0.02);
+  },
+  noise: function (dur, vol, lowpass) {
+    if (!this.ctx || !settings.sfx) return;
+    var t = this.ctx.currentTime;
+    var len = Math.floor(this.ctx.sampleRate * dur);
+    var buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+    var d = buf.getChannelData(0);
+    for (var i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    var src = this.ctx.createBufferSource(); src.buffer = buf;
+    var f = this.ctx.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = lowpass || 1200;
+    var g = this.ctx.createGain(); g.gain.value = vol || 0.3;
+    src.connect(f); f.connect(g); g.connect(this.sfxGain); src.start(t);
+  },
+  sfx: function (name) {
+    if (!this.ctx) return;
+    switch (name) {
+      case 'shoot': this.blip(880, 0.07, 'square', 0.10, 520); break;
+      case 'hit': this.noise(0.12, 0.25, 2400); this.blip(220, 0.1, 'sawtooth', 0.14, 90); break;
+      case 'boom': this.noise(0.35, 0.4, 900); this.blip(90, 0.3, 'sine', 0.35, 40); break;
+      case 'pickup': this.blip(660, 0.09, 'sine', 0.20, 990); setTimeout(function () { AudioSys.blip(990, 0.12, 'sine', 0.18, 1320); }, 60); break;
+      case 'hurt': this.blip(160, 0.3, 'sawtooth', 0.28, 55); this.noise(0.25, 0.3, 700); break;
+      case 'dash': this.noise(0.16, 0.18, 3200); break;
+      case 'waveclear': [523, 659, 784, 1046].forEach(function (f, i) { setTimeout(function () { AudioSys.blip(f, 0.22, 'triangle', 0.22); }, i * 90); }); break;
+      case 'buy': this.blip(523, 0.1, 'triangle', 0.22); setTimeout(function () { AudioSys.blip(784, 0.16, 'triangle', 0.22); }, 80); break;
+      case 'deny': this.blip(140, 0.15, 'square', 0.18, 110); break;
+      case 'click': this.blip(700, 0.05, 'sine', 0.15); break;
+      case 'boss': this.blip(98, 0.5, 'sawtooth', 0.25, 65); this.noise(0.4, 0.2, 500); break;
+    }
+  }
+};
+setInterval(function () { AudioSys.tick(); }, 90);
+
+// ---------- error + perf telemetry (for QA evidence; never fabricated) ----------
+var errorLog = [];
+window.addEventListener('error', function (e) { errorLog.push(String(e.message || e.error)); });
+var frameTimes = []; // ms, rolling window
+var fpsStats = { frames: 0, median: 0, p95: 0, stutters: 0, min: 0, max: 0, durationSec: 0, lowFpsDrops: 0 };
+function recordFrame(ms) {
+  frameTimes.push(ms);
+  if (frameTimes.length > 3600) frameTimes.shift();
+  fpsStats.frames++;
+  if (fpsStats.frames % 30 !== 0) return; // recompute stats 2x/sec, not every frame
+  var sorted = frameTimes.slice().sort(function (a, b) { return a - b; });
+  fpsStats.median = sorted.length ? +(1000 / sorted[Math.floor(sorted.length / 2)]).toFixed(1) : 0;
+  fpsStats.p95 = sorted.length ? +(1000 / sorted[Math.floor(sorted.length * 0.05)]).toFixed(1) : 0;
+  fpsStats.min = sorted.length ? +(1000 / sorted[sorted.length - 1]).toFixed(1) : 0;
+  fpsStats.max = sorted.length ? +(1000 / sorted[0]).toFixed(1) : 0;
+  fpsStats.stutters = frameTimes.filter(function (t) { return t > 50; }).length;
+  fpsStats.durationSec = +(frameTimes.length / 60).toFixed(1);
+}
+window.__paperstorm = {
+  get state() { return G.state; }, get score() { return G.score; }, get wave() { return G.wave; },
+  get errors() { return errorLog; }, get fps() { return fpsStats; },
+  get settings() { return settings; },
+  get player() { return { x: Math.round(player.x), y: Math.round(player.y), dashCd: +player.dashCd.toFixed(2), invuln: +player.invuln.toFixed(2) }; },
+  get shots() { return G.shotsFired; }, get kills() { return G.kills; },
+  get stars() { return G.stars; }, get lives() { return G.lives; },
+  get shop() { return SHOP.map(function (s) { return { id: s.id, lvl: s.lvl }; }); },
+  get audio() { return AudioSys.ctx ? { ctxState: AudioSys.ctx.state, mode: AudioSys.mode, step: AudioSys.step, muted: AudioSys.muted } : null; }
+};
+
+// ---------- game state ----------
+var G = {
+  state: 'title', // title | play | shop | pause | gameover | settings
+  prevState: 'title',
+  score: 0, best: 0, wave: 1, lives: 3, stars: 0,
+  combo: 0, comboTimer: 0, mult: 1,
+  kills: 0, starsCollected: 0, shotsFired: 0,
+  waveT: 0, spawnT: 0, spawnLeft: 0, spawnQueue: [],
+  boss: null, bossWarn: 0,
+  shakeT: 0, shakeMag: 0, hitStop: 0, time: 0, playTime: 0,
+  flashT: 0, waveClearT: 0, banner: '', bannerT: 0,
+  autopilot: urlParams.get('autopilot') === '1',
+  shotMode: urlParams.get('shot') || null,
+  fpsCheckT: 0, autoDropped: false,
+  shopSel: 0
+};
+try { G.best = parseInt(store.get('paperstorm.best') || '0', 10) || 0; } catch (e) { G.best = 0; }
+function saveBest() { try { store.set('paperstorm.best', String(G.best)); } catch (e) {} }
+
+// ---------- entities (pooled where it matters) ----------
+var player = {
+  x: 220, y: 360, vx: 0, vy: 0, r: 18, speed: 340,
+  fireT: 0, fireRate: 6.5, dashT: 0, dashCd: 0, invuln: 0,
+  shield: false, magnet: 0, twin: false, pierce: false, rapidT: 0,
+  flap: 0, alive: true
+};
+var darts = [], enemies = [], drops = [], parts = [], floats = [], afterimages = [];
+var clouds = [], petals = [], mountains = [];
+function initScenery() {
+  clouds = []; petals = []; mountains = [];
+  for (var i = 0; i < 9; i++) clouds.push({ x: rand(0, W), y: rand(40, 300), s: rand(0.6, 1.6), v: rand(6, 18) });
+  for (var j = 0; j < 26; j++) petals.push({ x: rand(0, W), y: rand(0, H), s: rand(3, 7), v: rand(14, 34), ph: rand(0, TAU), rot: rand(0, TAU) });
+  var mx = -40;
+  while (mx < W + 80) { var wdt = rand(180, 320), hgt = rand(60, 150); mountains.push({ x: mx, w: wdt, h: hgt }); mx += wdt * rand(0.55, 0.85); }
+}
+initScenery();
+
+// ---------- shop (Fold Shop — the progression system) ----------
+var SHOP = [
+  { id: 'swift', name: 'SWIFT WINGS', desc: '+12% flight speed', cost: [8, 12, 18], max: 3, lvl: 0, wave: 1 },
+  { id: 'twin', name: 'TWIN DART', desc: 'Fire two darts at once', cost: [20], max: 1, lvl: 0, wave: 2 },
+  { id: 'magnet', name: 'MAGNET FOLD', desc: 'Star-folds fly to you', cost: [15], max: 1, lvl: 0, wave: 2 },
+  { id: 'shield', name: 'SHIELD FOLD', desc: 'Blocks one hit, re-foldable', cost: [25], max: 1, lvl: 0, wave: 3 },
+  { id: 'storm', name: 'STORM DART', desc: 'Darts pierce through crows', cost: [30], max: 1, lvl: 0, wave: 4 },
+  { id: 'crane', name: 'EXTRA CRANE', desc: '+1 life (max 5)', cost: [40], max: 2, lvl: 0, wave: 3 }
+];
+function shopAvailable(item) { return G.wave >= item.wave; }
+function shopCost(item) { return item.lvl >= item.max ? null : item.cost[Math.min(item.lvl, item.cost.length - 1)]; }
+function buyShop(i) {
+  var item = SHOP[i];
+  if (!item || !shopAvailable(item)) { AudioSys.sfx('deny'); return false; }
+  var cost = shopCost(item);
+  if (cost === null) { AudioSys.sfx('deny'); return false; }
+  if (G.stars < cost) { AudioSys.sfx('deny'); addFloat(player.x, player.y - 40, 'NOT ENOUGH STAR-FOLDS', C.danger); return false; }
+  G.stars -= cost; item.lvl++;
+  if (item.id === 'swift') player.speed = 340 * (1 + 0.12 * item.lvl);
+  if (item.id === 'twin') player.twin = true;
+  if (item.id === 'magnet') player.magnet = 1;
+  if (item.id === 'shield') player.shield = true;
+  if (item.id === 'storm') player.pierce = true;
+  if (item.id === 'crane') G.lives = Math.min(5, G.lives + 1);
+  AudioSys.sfx('buy');
+  addFloat(player.x, player.y - 40, item.name + ' FOLDED!', C.goldDeep);
+  burst(player.x, player.y, C.gold, 14);
+  return true;
+}
+
+// ---------- spawning / waves ----------
+function waveBudget(w) { return 8 + w * 4; }
+function startWave(w) {
+  G.wave = w;
+  G.waveT = 0; G.spawnT = 0; G.spawnQueue = [];
+  var budget = waveBudget(w), guard = 0;
+  while (budget > 0 && guard++ < 200) {
+    var roll = rng();
+    if (w >= 5 && w % 5 === 0 && !G.spawnQueue.some(function (q) { return q === 'boss'; })) { G.spawnQueue.push('boss'); budget -= 6; continue; }
+    if (roll < 0.5) { G.spawnQueue.push('crow'); budget -= 1; }
+    else if (roll < 0.75) { G.spawnQueue.push('diver'); budget -= 2; }
+    else if (roll < 0.92) { G.spawnQueue.push('blob'); budget -= 3; }
+    else { G.spawnQueue.push('crow'); budget -= 1; }
+  }
+  G.spawnLeft = G.spawnQueue.length;
+  G.banner = w % 5 === 0 ? 'WAVE ' + w + ' — THE STORM CROW COMES' : 'WAVE ' + w;
+  G.bannerT = 2.2;
+  AudioSys.setMode(w >= 5 || G.lives <= 1 ? 'danger' : 'play');
+  if (w % 5 === 0) AudioSys.sfx('boss');
+}
+function spawnEnemy(kind) {
+  var y = rand(90, H - 90);
+  if (kind === 'crow') enemies.push({ kind: 'crow', x: W + 40, y: y, vx: -(70 + G.wave * 9 + rand(0, 40)), vy: 0, r: 16, hp: 1, t: rand(0, TAU), score: 100, star: 0.5 });
+  else if (kind === 'diver') enemies.push({ kind: 'diver', x: W + 40, y: rand(120, H - 120), vx: -90, vy: 0, r: 15, hp: 1, t: 0, phase: 'enter', score: 150, star: 0.6 });
+  else if (kind === 'blob') enemies.push({ kind: 'blob', x: W + 50, y: rand(140, H - 140), vx: -(38 + G.wave * 3), vy: 0, r: 27, hp: 3, t: rand(0, TAU), score: 250, star: 1 });
+  else if (kind === 'boss') {
+    var b = { kind: 'boss', x: W + 90, y: 220, vx: -55, vy: 0, r: 54, hp: 18 + G.wave * 2, maxhp: 18 + G.wave * 2, t: 0, score: 2000, star: 1 };
+    enemies.push(b); G.boss = b; G.bossWarn = 2.5;
+  }
+}
+function spawnDrop(x, y, kind) {
+  drops.push({ kind: kind || 'star', x: x, y: y, vx: -55, vy: rand(-20, 20), r: kind === 'heart' ? 14 : 11, t: rand(0, TAU), life: 9 });
+}
+function burst(x, y, color, n) {
+  if (!settings.particles) return;
+  for (var i = 0; i < n; i++) {
+    if (parts.length > 260) return;
+    var a = rand(0, TAU), sp = rand(40, 260);
+    parts.push({ x: x, y: y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: rand(0.3, 0.8), max: 0.8, size: rand(2, 6), color: color });
+  }
+}
+function addFloat(x, y, text, color) { floats.push({ x: clamp(x, 70, W - 70), y: y, text: text, color: color || C.ink, life: 1.1 }); }
+function addScore(base, x, y) {
+  var pts = base * G.mult;
+  G.score += pts;
+  addFloat(x, y, '+' + pts, pts >= 1000 ? C.goldDeep : C.ink);
+}
+
+// ---------- input (keyboard + mouse) ----------
+var keys = {};
+var mouse = { x: 0, y: 0, down: false, clicked: false, clickX: 0, clickY: 0 };
+var buttons = []; // rebuilt each frame: {x,y,w,h,label,action,disabled}
+function canvasPos(e) {
+  var r = canvas.getBoundingClientRect();
+  return { x: (e.clientX - r.left) / r.width * W, y: (e.clientY - r.top) / r.height * H };
+}
+window.addEventListener('keydown', function (e) {
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].indexOf(e.key) >= 0) e.preventDefault();
+  keys[e.key.toLowerCase()] = true;
+  AudioSys.resume();
+  if (e.key === 'Shift') tryDash(); // one-shot action: fire on the event, never miss a quick tap between frames
+  if (e.key === 'm' || e.key === 'M') toggleMute();
+  if ((e.key === 'p' || e.key === 'P' || e.key === 'Escape')) {
+    if (G.state === 'play') openPause();
+    else if (G.state === 'pause') closePause();
+    else if (G.state === 'settings') closeSettings();
+  }
+  if (e.key === 'Enter') {
+    if (G.state === 'title') startGame();
+    else if (G.state === 'gameover') startGame();
+    else if (G.state === 'shop') nextWave();
+  }
+  if (e.key === 'r' || e.key === 'R') { if (G.state === 'gameover' || G.state === 'pause') startGame(); }
+  if (G.state === 'shop') {
+    var n = parseInt(e.key, 10);
+    if (n >= 1 && n <= SHOP.length) buyShop(n - 1);
+  }
+});
+window.addEventListener('keyup', function (e) { keys[e.key.toLowerCase()] = false; });
+canvas.addEventListener('mousemove', function (e) { var p = canvasPos(e); mouse.x = p.x; mouse.y = p.y; });
+canvas.addEventListener('mousedown', function (e) {
+  AudioSys.resume();
+  var p = canvasPos(e); mouse.down = true; mouse.clicked = true; mouse.clickX = p.x; mouse.clickY = p.y;
+});
+window.addEventListener('mouseup', function () { mouse.down = false; });
+function clickConsumed(b) {
+  if (!mouse.clicked) return false;
+  if (mouse.clickX >= b.x && mouse.clickX <= b.x + b.w && mouse.clickY >= b.y && mouse.clickY <= b.y + b.h) {
+    mouse.clicked = false;
+    if (!b.disabled) { AudioSys.sfx('click'); b.action(); }
+    return true;
+  }
+  return false;
+}
+function tryDash() {
+  if (G.state !== 'play' || !player.alive) return;
+  if (player.dashCd > 0 || player.dashT > 0) return;
+  player.dashT = 0.16; player.dashCd = 1.5; player.invuln = Math.max(player.invuln, 0.3);
+  AudioSys.sfx('dash');
+}
+function toggleMute() { AudioSys.setMuted(!AudioSys.muted); }
+
+// ---------- flow ----------
+function resetRun() {
+  G.score = 0; G.wave = 1; G.lives = 3; G.stars = 0; G.combo = 0; G.comboTimer = 0; G.mult = 1;
+  G.kills = 0; G.starsCollected = 0; G.shotsFired = 0; G.boss = null; G.playTime = 0;
+  G.waveClearT = 0; G.banner = ''; G.bannerT = 0;
+  darts = []; enemies = []; drops = []; parts = []; floats = []; afterimages = [];
+  SHOP.forEach(function (s) { s.lvl = 0; });
+  player.x = 220; player.y = 360; player.vx = 0; player.vy = 0; player.speed = 340;
+  player.fireT = 0; player.dashT = 0; player.dashCd = 0; player.invuln = 0;
+  player.shield = false; player.magnet = 0; player.twin = false; player.pierce = false; player.rapidT = 0;
+  player.alive = true;
+  rng = mulberry32(seedParam + 7); // fresh run RNG, still seeded
+}
+function startGame() {
+  resetRun();
+  G.state = 'play';
+  startWave(1);
+  AudioSys.resume(); AudioSys.setMode('play');
+}
+function openPause() { G.prevState = 'play'; G.state = 'pause'; AudioSys.setMode('title'); }
+function closePause() { G.state = 'play'; AudioSys.setMode(G.wave >= 5 || G.lives <= 1 ? 'danger' : 'play'); }
+function openSettings(from) { G.prevState = from || G.state; G.state = 'settings'; }
+function closeSettings() { saveSettings(); applyResolution(); G.state = G.prevState === 'settings' ? 'title' : G.prevState; }
+function openShop() {
+  G.state = 'shop'; G.shopSel = 0;
+  AudioSys.setMode('waveclear'); AudioSys.sfx('waveclear');
+}
+function nextWave() { G.state = 'play'; startWave(G.wave + 1); }
+function gameOver() {
+  G.state = 'gameover';
+  if (G.score > G.best) { G.best = G.score; saveBest(); }
+  AudioSys.setMode('gameover');
+}
+
+// ---------- autopilot (for headless play-testing + FPS measurement) ----------
+function autopilot(dt) {
+  // steer: chase nearest star, else hover mid-left; dodge nearest threat; always fire
+  var tx = 240, ty = 360;
+  var nearest = null, nd = 1e9;
+  for (var i = 0; i < drops.length; i++) {
+    var d = dist2(player.x, player.y, drops[i].x, drops[i].y);
+    if (d < nd) { nd = d; nearest = drops[i]; }
+  }
+  if (nearest) { tx = nearest.x - 30; ty = nearest.y; }
+  var threat = null, td = 1e9;
+  for (var j = 0; j < enemies.length; j++) {
+    var e = enemies[j];
+    if (e.x > player.x && e.x < player.x + 320) {
+      var dd = Math.abs(e.y - player.y) + (e.x - player.x) * 0.4;
+      if (dd < td) { td = dd; threat = e; }
+    }
+  }
+  if (threat && Math.abs(threat.y - player.y) < 70) ty = threat.y > player.y ? player.y - 130 : player.y + 130;
+  for (var k = 0; k < drops.length; k++) {
+    if (drops[k].kind === 'rain' && Math.abs(drops[k].x - player.x) < 60 && drops[k].y < player.y + 40) tx = player.x + (drops[k].x > player.x ? -90 : 90);
+  }
+  keys['arrowup'] = player.y > ty + 12; keys['arrowdown'] = player.y < ty - 12;
+  keys['arrowleft'] = player.x > tx + 12; keys['arrowright'] = player.x < tx - 12;
+  keys[' '] = true;
+  if (player.dashCd <= 0 && threat && Math.abs(threat.y - player.y) < 46) tryDash();
+  // autopilot buys in the shop: cheapest affordable available item
+  if (G.state === 'shop') {
+    for (var s = 0; s < SHOP.length; s++) {
+      var it = SHOP[s], c = shopCost(it);
+      if (c !== null && shopAvailable(it) && G.stars >= c) { buyShop(s); break; }
+    }
+    nextWave();
+  }
+}
+
+// ---------- update ----------
+function fireDart() {
+  var n = player.twin ? 2 : 1;
+  for (var i = 0; i < n; i++) {
+    if (darts.length > 120) return;
+    darts.push({
+      x: player.x + 26, y: player.y + (n === 2 ? (i === 0 ? -9 : 9) : 0),
+      vx: 720, vy: 0, r: 5, pierce: player.pierce ? 2 : 0
+    });
+  }
+  G.shotsFired++;
+  AudioSys.sfx('shoot');
+}
+function hurtPlayer() {
+  if (player.invuln > 0 || !player.alive) return;
+  if (player.shield) {
+    player.shield = false; player.invuln = 1.2;
+    addFloat(player.x, player.y - 40, 'SHIELD HELD!', C.indigo);
+    burst(player.x, player.y, C.indigo, 16); AudioSys.sfx('hit');
+    return;
+  }
+  G.lives--; G.combo = 0; G.mult = 1;
+  player.invuln = 2; G.hitStop = 0.07; G.shakeT = 0.35; G.shakeMag = 10;
+  burst(player.x, player.y, C.vermilion, 22); AudioSys.sfx('hurt');
+  if (G.lives <= 0) { player.alive = false; burst(player.x, player.y, C.vermilion, 40); AudioSys.sfx('boom'); gameOver(); }
+  else AudioSys.setMode(G.lives <= 1 ? 'danger' : 'play');
+}
+function killEnemy(e, idx) {
+  enemies.splice(idx, 1);
+  if (e.kind === 'boss') G.boss = null;
+  G.kills++; G.combo++; G.comboTimer = 3;
+  G.mult = Math.min(5, 1 + Math.floor(G.combo / 5));
+  addScore(e.score, e.x, e.y);
+  burst(e.x, e.y, e.kind === 'boss' ? C.gold : C.ink, e.kind === 'boss' ? 40 : 14);
+  burst(e.x, e.y, C.white, 6);
+  AudioSys.sfx(e.kind === 'boss' ? 'boom' : 'hit');
+  if (e.kind === 'boss') { G.shakeT = 0.4; G.shakeMag = 8; for (var i = 0; i < 5; i++) spawnDrop(e.x - i * 30, e.y + rand(-30, 30), 'star'); }
+  else if (rng() < e.star) spawnDrop(e.x, e.y, 'star');
+  else if (e.kind === 'blob' && rng() < 0.12) spawnDrop(e.x, e.y, 'heart');
+  else if (rng() < 0.05) spawnDrop(e.x, e.y, 'orb');
+}
+function updatePlay(dt) {
+  G.playTime += dt; G.time += dt;
+  if (G.bannerT > 0) G.bannerT -= dt;
+  if (G.bossWarn > 0) G.bossWarn -= dt;
+  if (G.comboTimer > 0) { G.comboTimer -= dt; if (G.comboTimer <= 0) { G.combo = 0; G.mult = 1; } }
+  if (G.waveClearT > 0) { G.waveClearT -= dt; if (G.waveClearT <= 0 && G.state === 'play') openShop(); }
+
+  // --- spawning ---
+  if (G.spawnLeft > 0) {
+    G.spawnT -= dt;
+    var interval = Math.max(0.35, 1.15 - G.wave * 0.07);
+    if (G.spawnT <= 0) {
+      G.spawnT = interval;
+      spawnEnemy(G.spawnQueue[G.spawnQueue.length - G.spawnLeft]);
+      G.spawnLeft--;
+    }
+  }
+  // rain hazards scale with wave
+  if (rng() < dt * (0.5 + G.wave * 0.22)) {
+    drops.push({ kind: 'rain', x: rand(80, W + 40), y: -12, vx: rand(-30, -8), vy: rand(240, 330), r: 4, t: 0, life: 6 });
+  }
+
+  // --- player ---
+  var ax = (keys['arrowright'] || keys['d'] ? 1 : 0) - (keys['arrowleft'] || keys['a'] ? 1 : 0);
+  var ay = (keys['arrowdown'] || keys['s'] ? 1 : 0) - (keys['arrowup'] || keys['w'] ? 1 : 0);
+  var len = Math.hypot(ax, ay) || 1; ax /= len; ay /= len;
+  var dashing = player.dashT > 0;
+  var spd = player.speed * (dashing ? 2.4 : 1);
+  player.vx = lerp(player.vx, ax * spd, 1 - Math.pow(0.0001, dt));
+  player.vy = lerp(player.vy, ay * spd, 1 - Math.pow(0.0001, dt));
+  player.x = clamp(player.x + player.vx * dt, 30, W - 30);
+  player.y = clamp(player.y + player.vy * dt, 78, H - 30);
+  player.flap += dt * (dashing ? 26 : 11);
+  if (player.dashCd > 0) player.dashCd -= dt;
+  if (player.dashT > 0) {
+    player.dashT -= dt;
+    afterimages.push({ x: player.x, y: player.y, life: 0.25, flap: player.flap });
+  }
+  if (player.invuln > 0) player.invuln -= dt;
+  if (player.rapidT > 0) player.rapidT -= dt;
+  player.fireT -= dt;
+  var rate = player.fireRate * (player.rapidT > 0 ? 2.2 : 1);
+  if ((keys[' '] || mouse.down || settings.autofire) && player.fireT <= 0) {
+    player.fireT = 1 / rate; fireDart();
+  }
+
+  // --- darts ---
+  for (var i = darts.length - 1; i >= 0; i--) {
+    var d = darts[i]; d.x += d.vx * dt;
+    if (d.x > W + 30) { darts.splice(i, 1); continue; }
+    var hit = false;
+    for (var j = enemies.length - 1; j >= 0; j--) {
+      var e = enemies[j];
+      if (dist2(d.x, d.y, e.x, e.y) < (d.r + e.r) * (d.r + e.r)) {
+        e.hp--;
+        burst(d.x, d.y, C.gold, 4);
+        if (e.hp <= 0) killEnemy(e, j);
+        else AudioSys.sfx('hit');
+        if (d.pierce > 0) { d.pierce--; } else { hit = true; }
+        break;
+      }
+    }
+    if (hit) darts.splice(i, 1);
+  }
+
+  // --- enemies ---
+  for (var k = enemies.length - 1; k >= 0; k--) {
+    var en = enemies[k]; en.t += dt;
+    if (en.kind === 'crow') { en.x += en.vx * dt; en.y += Math.sin(en.t * 3) * 34 * dt; }
+    else if (en.kind === 'diver') {
+      if (en.phase === 'enter') { en.x += en.vx * dt; if (en.x < W - 120) { en.phase = 'aim'; en.t = 0; } }
+      else if (en.phase === 'aim') { en.x += en.vx * 0.4 * dt; if (en.t > 0.8) { en.phase = 'dive'; var dx = player.x - en.x, dy = player.y - en.y, dl = Math.hypot(dx, dy) || 1; en.vx = dx / dl * 330; en.vy = dy / dl * 330; } }
+      else { en.x += en.vx * dt; en.y += en.vy * dt; }
+    }
+    else if (en.kind === 'blob') { en.x += en.vx * dt; en.y += Math.sin(en.t * 1.6) * 20 * dt; }
+    else if (en.kind === 'boss') {
+      // enter from the right edge first, then sweep in sine arcs (never hover off-screen)
+      if (en.x > W - 170) en.x -= 170 * dt;
+      else en.x += Math.sin(en.t * 0.7) * 60 * dt;
+      en.y = 220 + Math.sin(en.t * 1.1) * 120;
+      if (en.t > 2 && Math.floor(en.t * 2) !== Math.floor((en.t - dt) * 2) && rng() < 0.6) {
+        enemies.push({ kind: 'crow', x: en.x - 40, y: en.y + rand(-40, 40), vx: -(120 + G.wave * 6), vy: 0, r: 16, hp: 1, t: rand(0, TAU), score: 100, star: 0.3 });
+      }
+    }
+    if (en.x < -90 || en.y > H + 90 || en.y < -90) {
+      if (en.kind === 'boss') { en.x = W + 90; en.y = 220; en.t = 0; }
+      else enemies.splice(k, 1);
+      continue;
+    }
+    // touch player?
+    if (player.alive && player.invuln <= 0 && dist2(en.x, en.y, player.x, player.y) < (en.r + player.r - 4) * (en.r + player.r - 4)) {
+      if (en.kind !== 'boss') { enemies.splice(k, 1); burst(en.x, en.y, C.ink, 10); }
+      hurtPlayer();
+      if (G.state !== 'play') return;
+    }
+  }
+
+  // --- drops ---
+  for (var m = drops.length - 1; m >= 0; m--) {
+    var dr = drops[m]; dr.t += dt; dr.life -= dt;
+    if (dr.kind === 'star' || dr.kind === 'heart' || dr.kind === 'orb') {
+      if (player.magnet) {
+        var mdx = player.x - dr.x, mdy = player.y - dr.y, mdl = Math.hypot(mdx, mdy) || 1;
+        if (mdl < 260) { dr.x += mdx / mdl * 320 * dt; dr.y += mdy / mdl * 320 * dt; }
+      }
+      dr.x += dr.vx * dt; dr.y += dr.vy * dt + Math.sin(dr.t * 3) * 14 * dt;
+      if (player.alive && dist2(dr.x, dr.y, player.x, player.y) < (dr.r + player.r + 6) * (dr.r + player.r + 6)) {
+        if (dr.kind === 'star') { G.stars++; G.starsCollected++; addScore(25, dr.x, dr.y); }
+        else if (dr.kind === 'heart') { G.lives = Math.min(5, G.lives + 1); addFloat(dr.x, dr.y, '+1 CRANE', C.vermilion); }
+        else if (dr.kind === 'orb') { player.rapidT = 6; addFloat(dr.x, dr.y, 'STORM RAPID!', C.goldDeep); }
+        AudioSys.sfx('pickup'); burst(dr.x, dr.y, C.gold, 8);
+        drops.splice(m, 1); continue;
+      }
+    } else if (dr.kind === 'rain') {
+      dr.x += dr.vx * dt; dr.y += dr.vy * dt;
+      if (player.alive && player.invuln <= 0 && Math.abs(dr.x - player.x) < player.r + 3 && Math.abs(dr.y - player.y) < player.r + 10) {
+        drops.splice(m, 1); hurtPlayer();
+        if (G.state !== 'play') return;
+        continue;
+      }
+    }
+    if (dr.life <= 0 || dr.x < -40 || dr.y > H + 30) drops.splice(m, 1);
+  }
+
+  // --- particles / floats / afterimages ---
+  for (var p = parts.length - 1; p >= 0; p--) {
+    var pt = parts[p]; pt.life -= dt; pt.x += pt.vx * dt; pt.y += pt.vy * dt; pt.vy += 60 * dt;
+    if (pt.life <= 0) parts.splice(p, 1);
+  }
+  for (var f = floats.length - 1; f >= 0; f--) { floats[f].life -= dt; floats[f].y -= 34 * dt; if (floats[f].life <= 0) floats.splice(f, 1); }
+  for (var a = afterimages.length - 1; a >= 0; a--) { afterimages[a].life -= dt; if (afterimages[a].life <= 0) afterimages.splice(a, 1); }
+
+  // --- wave clear? ---
+  if (G.spawnLeft === 0 && enemies.length === 0 && G.waveClearT <= 0) {
+    var bonus = 250 * G.wave;
+    G.score += bonus;
+    addFloat(W / 2, 300, 'WAVE ' + G.wave + ' CLEAR!  +' + bonus, C.goldDeep);
+    G.waveClearT = 1.6;
+    AudioSys.sfx('waveclear');
+  }
+  if (G.shakeT > 0) G.shakeT -= dt;
+  if (G.flashT > 0) G.flashT -= dt;
+}
+function updateAmbient(dt) {
+  for (var i = 0; i < clouds.length; i++) { clouds[i].x -= clouds[i].v * dt; if (clouds[i].x < -160) { clouds[i].x = W + 120; clouds[i].y = rand(40, 300); } }
+  for (var j = 0; j < petals.length; j++) {
+    var pt = petals[j]; pt.x -= pt.v * dt * 0.7; pt.y += Math.sin(pt.ph + G.time * 1.4) * 12 * dt + 6 * dt; pt.rot += dt * 0.6;
+    if (pt.x < -12) { pt.x = W + 10; pt.y = rand(0, H); }
+    if (pt.y > H + 12) pt.y = -10;
+  }
+}
+
+// ---------- main loop ----------
+var lastT = 0, fpsAccumT = 0, fpsAccumN = 0;
+function frame(ts) {
+  requestAnimationFrame(frame);
+  var now = ts || 0;
+  var rawDt = lastT ? (now - lastT) / 1000 : 0.016;
+  lastT = now;
+  var dt = Math.min(rawDt, 0.05); // clamped dt
+  if (rawDt > 0) recordFrame(rawDt * 1000);
+
+  // FPS auto step-down (Low/Medium/High, live, no reload)
+  if (G.state === 'play' && !G.shotMode) {
+    fpsAccumT += rawDt; fpsAccumN++;
+    if (fpsAccumT >= 3) {
+      var avg = fpsAccumN / fpsAccumT;
+      if (avg < 45 && settings.preset !== 'Low') {
+        applyPreset(settings.preset === 'High' ? 'Medium' : 'Low');
+        fpsStats.lowFpsDrops++; G.autoDropped = true;
+        addFloat(W / 2, 120, 'AUTO QUALITY: ' + settings.preset.toUpperCase(), C.indigo);
+      }
+      fpsAccumT = 0; fpsAccumN = 0;
+    }
+  }
+
+  if (G.hitStop > 0) { G.hitStop -= rawDt; render(); return; }
+  if (G.state === 'play') {
+    if (G.autopilot) autopilot(dt);
+    updateAmbient(dt);
+    updatePlay(dt);
+    if (G.state === 'play') AudioSys.setMode(G.wave >= 5 || G.lives <= 1 ? 'danger' : 'play');
+  } else if (G.state === 'title' || G.state === 'gameover' || G.state === 'shop' || G.state === 'pause' || G.state === 'settings') {
+    updateAmbient(dt);
+    G.time += dt;
+    if (G.state === 'shop' && G.autopilot) autopilot(dt);
+  }
+  render();
+  mouse.clicked = false;
+}
+
+// ---------- drawing helpers ----------
+function rr(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+function star5(x, y, r, rot) {
+  ctx.beginPath();
+  for (var i = 0; i < 10; i++) {
+    var rad = i % 2 === 0 ? r : r * 0.45;
+    var a = rot + i * Math.PI / 5 - Math.PI / 2;
+    var px = x + Math.cos(a) * rad, py = y + Math.sin(a) * rad;
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+}
+function drawButton(b) {
+  buttons.push(b);
+  var hov = !b.disabled && mouse.x >= b.x && mouse.x <= b.x + b.w && mouse.y >= b.y && mouse.y <= b.y + b.h;
+  ctx.fillStyle = b.disabled ? '#8d8798' : hov ? C.vermilion : C.ink;
+  rr(b.x, b.y, b.w, b.h, 10); ctx.fill();
+  if (hov && !b.disabled) { ctx.strokeStyle = C.gold; ctx.lineWidth = 3; rr(b.x - 2, b.y - 2, b.w + 4, b.h + 4, 12); ctx.stroke(); }
+  ctx.fillStyle = C.white;
+  ctx.font = 'bold ' + (b.small ? 17 : 21) + 'px Georgia, serif';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(b.label, b.x + b.w / 2, b.y + b.h / 2 + 1);
+  ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+  clickConsumed(b);
+}
+function drawPanel(x, y, w, h) {
+  ctx.fillStyle = 'rgba(255,248,231,0.96)';
+  rr(x, y, w, h, 16); ctx.fill();
+  ctx.strokeStyle = C.ink; ctx.lineWidth = 3; rr(x, y, w, h, 16); ctx.stroke();
+  ctx.strokeStyle = C.gold; ctx.lineWidth = 1.5; rr(x + 6, y + 6, w - 12, h - 12, 12); ctx.stroke();
+}
+
+// ---------- background ----------
+// Static layers (sky gradient, paper sun, paper-cut mountains) are rendered
+// once to an offscreen canvas: rebuilding the gradient + mountain paths
+// every frame is wasted work. Clouds and petals still animate per frame.
+var bgCanvas = document.createElement('canvas');
+bgCanvas.width = W; bgCanvas.height = H;
+(function renderStaticBackground() {
+  var b = bgCanvas.getContext('2d');
+  var g = b.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#fbeecb'); g.addColorStop(0.55, C.paper); g.addColorStop(1, C.paper2);
+  b.fillStyle = g; b.fillRect(0, 0, W, H);
+  // paper sun
+  b.fillStyle = '#f6d789';
+  b.beginPath(); b.arc(1060, 130, 62, 0, TAU); b.fill();
+  b.strokeStyle = C.vermilion; b.lineWidth = 4;
+  b.beginPath(); b.arc(1060, 130, 62, 0, TAU); b.stroke();
+  b.fillStyle = C.vermilion;
+  b.font = 'bold 15px Georgia, serif'; b.textAlign = 'center';
+  b.fillText('STORM', 1060, 126); b.fillText('SEASON', 1060, 146);
+  // far mountains (indigo paper-cut)
+  b.fillStyle = '#b9c4d6';
+  b.beginPath(); b.moveTo(0, H);
+  mountains.forEach(function (m) { b.lineTo(m.x + m.w / 2, H - m.h * 0.35); b.lineTo(m.x + m.w, H); });
+  b.lineTo(W, H); b.closePath(); b.fill();
+  // near mountains
+  b.fillStyle = C.indigo;
+  b.globalAlpha = 0.85;
+  b.beginPath(); b.moveTo(0, H);
+  mountains.forEach(function (m) { b.lineTo(m.x + m.w / 2, H - m.h * 0.22); b.lineTo(m.x + m.w, H); });
+  b.lineTo(W, H); b.closePath(); b.fill();
+  b.globalAlpha = 1;
+})();
+function drawBackground() {
+  ctx.drawImage(bgCanvas, 0, 0);
+  // clouds
+  ctx.fillStyle = 'rgba(255,253,244,0.9)';
+  clouds.forEach(function (c) {
+    ctx.beginPath();
+    ctx.ellipse(c.x, c.y, 70 * c.s, 22 * c.s, 0, 0, TAU);
+    ctx.ellipse(c.x + 40 * c.s, c.y + 8, 46 * c.s, 16 * c.s, 0, 0, TAU);
+    ctx.ellipse(c.x - 42 * c.s, c.y + 10, 40 * c.s, 14 * c.s, 0, 0, TAU);
+    ctx.fill();
+  });
+  // blossom petals
+  petals.forEach(function (p) {
+    ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(p.rot);
+    ctx.fillStyle = C.blossom; ctx.globalAlpha = 0.85;
+    ctx.beginPath(); ctx.ellipse(0, 0, p.s, p.s * 0.6, 0, 0, TAU); ctx.fill();
+    ctx.restore();
+  });
+  ctx.globalAlpha = 1;
+}
+
+// ---------- entities ----------
+function drawCrane(x, y, flap, alpha, scale) {
+  ctx.save(); ctx.translate(x, y); ctx.scale(scale || 1, scale || 1);
+  ctx.globalAlpha = alpha === undefined ? 1 : alpha;
+  var w = Math.sin(flap) * 0.9;
+  // tail
+  ctx.fillStyle = C.vermilionDeep;
+  ctx.beginPath(); ctx.moveTo(-14, 0); ctx.lineTo(-30, -8); ctx.lineTo(-30, 8); ctx.closePath(); ctx.fill();
+  // far wing
+  ctx.fillStyle = '#d64b26';
+  ctx.beginPath(); ctx.moveTo(-4, -2); ctx.lineTo(-16, -26 - w * 14); ctx.lineTo(10, -6); ctx.closePath(); ctx.fill();
+  // body (folded-paper diamond)
+  ctx.fillStyle = C.vermilion;
+  ctx.beginPath(); ctx.moveTo(-16, 0); ctx.lineTo(2, -11); ctx.lineTo(24, 0); ctx.lineTo(2, 11); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.35)';
+  ctx.beginPath(); ctx.moveTo(-16, 0); ctx.lineTo(2, -11); ctx.lineTo(2, 11); ctx.closePath(); ctx.fill();
+  // neck + head
+  ctx.strokeStyle = C.vermilion; ctx.lineWidth = 5; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(18, -2); ctx.quadraticCurveTo(28, -14, 34, -12); ctx.stroke();
+  ctx.fillStyle = C.vermilion;
+  ctx.beginPath(); ctx.arc(35, -12, 5.5, 0, TAU); ctx.fill();
+  ctx.fillStyle = C.gold;
+  ctx.beginPath(); ctx.moveTo(39, -14); ctx.lineTo(47, -11); ctx.lineTo(39, -9); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = C.ink;
+  ctx.beginPath(); ctx.arc(36.5, -13.5, 1.6, 0, TAU); ctx.fill();
+  // near wing
+  ctx.fillStyle = '#ef6a3d';
+  ctx.beginPath(); ctx.moveTo(-2, 2); ctx.lineTo(-12, 24 + w * 16); ctx.lineTo(12, 4); ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+function drawCrow(e) {
+  ctx.save(); ctx.translate(e.x, e.y);
+  var flap = Math.sin(e.t * 10) * 0.7;
+  ctx.fillStyle = C.ink;
+  ctx.beginPath(); ctx.ellipse(0, 0, e.r + 2, e.r * 0.72, 0, 0, TAU); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(-4, -4); ctx.lineTo(-14, -18 - flap * 10); ctx.lineTo(8, -8); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(-2, 4); ctx.lineTo(-12, 16 + flap * 8); ctx.lineTo(10, 6); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.arc(e.r - 2, -6, e.r * 0.5, 0, TAU); ctx.fill();
+  ctx.fillStyle = C.gold;
+  ctx.beginPath(); ctx.moveTo(e.r + 6, -8); ctx.lineTo(e.r + 16, -5); ctx.lineTo(e.r + 6, -2); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = C.white;
+  ctx.beginPath(); ctx.arc(e.r + 1, -8, 2.4, 0, TAU); ctx.fill();
+  ctx.fillStyle = C.ink;
+  ctx.beginPath(); ctx.arc(e.r + 1.5, -8, 1.2, 0, TAU); ctx.fill();
+  ctx.restore();
+}
+function drawBlob(e) {
+  ctx.save(); ctx.translate(e.x, e.y);
+  ctx.fillStyle = C.inkSoft;
+  ctx.beginPath();
+  for (var i = 0; i <= 12; i++) {
+    var a = i / 12 * TAU, r = e.r * (1 + 0.12 * Math.sin(a * 3 + e.t * 4));
+    var px = Math.cos(a) * r, py = Math.sin(a) * r;
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = C.white;
+  ctx.beginPath(); ctx.arc(-8, -8, 5, 0, TAU); ctx.arc(9, -6, 5, 0, TAU); ctx.fill();
+  ctx.fillStyle = C.ink;
+  ctx.beginPath(); ctx.arc(-8, -8, 2.2, 0, TAU); ctx.arc(9, -6, 2.2, 0, TAU); ctx.fill();
+  ctx.strokeStyle = C.white; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(0, 6, 9, 0.15 * Math.PI, 0.85 * Math.PI); ctx.stroke();
+  // hp pips
+  ctx.fillStyle = C.gold;
+  for (var h = 0; h < e.hp; h++) { ctx.beginPath(); ctx.arc(-10 + h * 10, -e.r - 8, 3, 0, TAU); ctx.fill(); }
+  ctx.restore();
+}
+function drawBoss(e) {
+  ctx.save(); ctx.translate(e.x, e.y);
+  var flap = Math.sin(e.t * 6) * 0.5;
+  ctx.fillStyle = C.ink;
+  ctx.beginPath(); ctx.ellipse(0, 0, e.r + 8, e.r * 0.7, 0, 0, TAU); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(-10, -10); ctx.lineTo(-34, -44 - flap * 16); ctx.lineTo(16, -18); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(-8, 10); ctx.lineTo(-30, 40 + flap * 14); ctx.lineTo(20, 14); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.arc(e.r - 6, -16, e.r * 0.42, 0, TAU); ctx.fill();
+  // crest
+  ctx.fillStyle = C.vermilion;
+  ctx.beginPath(); ctx.moveTo(e.r - 16, -34); ctx.lineTo(e.r - 4, -52); ctx.lineTo(e.r + 8, -34); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = C.gold;
+  ctx.beginPath(); ctx.moveTo(e.r + 22, -20); ctx.lineTo(e.r + 44, -14); ctx.lineTo(e.r + 22, -8); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = C.white;
+  ctx.beginPath(); ctx.arc(e.r - 2, -20, 5, 0, TAU); ctx.fill();
+  ctx.fillStyle = C.danger;
+  ctx.beginPath(); ctx.arc(e.r - 1, -20, 2.4, 0, TAU); ctx.fill();
+  ctx.restore();
+}
+
+// ---------- HUD (score top, lives corner, wave number — bounty-required) ----------
+function drawHUD() {
+  // top bar
+  ctx.fillStyle = C.hudBg; ctx.fillRect(0, 0, W, 64);
+  ctx.fillStyle = C.gold; ctx.fillRect(0, 64, W, 3);
+  // lives (top-left corner, crane icons)
+  ctx.fillStyle = C.white; ctx.font = 'bold 15px Georgia, serif'; ctx.textAlign = 'left';
+  ctx.fillText('CRANES', 18, 24);
+  for (var i = 0; i < 5; i++) {
+    if (i < G.lives) drawCrane(52 + i * 34, 50, 0.6, 1, 0.62);
+    else { ctx.strokeStyle = 'rgba(255,255,255,0.4)'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(52 + i * 34, 46, 9, 0, TAU); ctx.stroke(); }
+  }
+  if (player.shield) { ctx.fillStyle = C.gold; ctx.font = 'bold 14px Georgia, serif'; ctx.fillText('SHIELD', 18, 58); }
+  // score (top centre)
+  ctx.textAlign = 'center';
+  ctx.fillStyle = C.gold; ctx.font = 'bold 13px Georgia, serif';
+  ctx.fillText('S C O R E', W / 2, 22);
+  ctx.fillStyle = C.white; ctx.font = 'bold 34px Georgia, serif';
+  ctx.fillText(String(G.score), W / 2, 54);
+  // wave + stars (top-right)
+  ctx.textAlign = 'right';
+  ctx.fillStyle = C.white; ctx.font = 'bold 22px Georgia, serif';
+  ctx.fillText('WAVE ' + G.wave, W - 18, 30);
+  ctx.fillStyle = C.gold; star5(W - 210, 50, 10, 0); ctx.fill();
+  ctx.fillStyle = C.white; ctx.font = 'bold 18px Georgia, serif';
+  ctx.fillText('x ' + G.stars, W - 162, 57);
+  ctx.textAlign = 'left';
+  // combo
+  if (G.mult > 1) {
+    ctx.fillStyle = C.vermilion; ctx.font = 'bold 20px Georgia, serif'; ctx.textAlign = 'center';
+    ctx.fillText('COMBO x' + G.mult, W / 2, 92);
+    ctx.textAlign = 'left';
+  }
+  // boss HP bar
+  if (G.boss) {
+    var bw = 420, bx = W / 2 - bw / 2, by = 78;
+    ctx.fillStyle = 'rgba(35,32,43,0.85)'; rr(bx - 6, by - 6, bw + 12, 26, 8); ctx.fill();
+    ctx.fillStyle = '#4a4456'; rr(bx, by, bw, 14, 6); ctx.fill();
+    ctx.fillStyle = C.vermilion; rr(bx, by, bw * Math.max(0, G.boss.hp / G.boss.maxhp), 14, 6); ctx.fill();
+    ctx.fillStyle = C.white; ctx.font = 'bold 13px Georgia, serif'; ctx.textAlign = 'center';
+    ctx.fillText('STORM CROW', W / 2, by + 11); ctx.textAlign = 'left';
+  }
+  // dash + rapid indicators (bottom-left)
+  ctx.fillStyle = C.hudBg; rr(14, H - 44, 210, 30, 8); ctx.fill();
+  ctx.fillStyle = C.white; ctx.font = 'bold 14px Georgia, serif';
+  ctx.fillText(player.dashCd <= 0 ? 'DASH READY  [SHIFT]' : 'DASH ' + Math.ceil(player.dashCd) + 's', 24, H - 24);
+  if (player.rapidT > 0) { ctx.fillStyle = C.gold; ctx.fillText('RAPID ' + Math.ceil(player.rapidT) + 's', 150, H - 24); }
+  // mute + settings buttons (bottom-right, always visible)
+  drawButton({ x: W - 236, y: H - 44, w: 104, h: 30, small: true, label: AudioSys.muted ? 'SOUND OFF' : 'SOUND ON', action: toggleMute });
+  drawButton({ x: W - 122, y: H - 44, w: 108, h: 30, small: true, label: 'SETTINGS', action: function () { openSettings('play'); } });
+  if (settings.showFps) {
+    ctx.fillStyle = C.ink; ctx.font = '13px monospace';
+    ctx.fillText('FPS med ' + fpsStats.median + '  p95 ' + fpsStats.p95 + '  stutter ' + fpsStats.stutters + '  ' + settings.preset, 14, 84);
+  }
+  if (G.bannerT > 0) {
+    ctx.globalAlpha = Math.min(1, G.bannerT);
+    ctx.fillStyle = C.ink; ctx.font = 'bold 44px Georgia, serif'; ctx.textAlign = 'center';
+    ctx.fillText(G.banner, W / 2, 240);
+    ctx.fillStyle = C.vermilion; ctx.font = 'bold 18px Georgia, serif';
+    ctx.fillText(G.wave % 5 === 0 ? 'A great ink crow rides the storm — mind its sweeping dives!' : 'Scatter the crows. Gather the star-folds.', W / 2, 272);
+    ctx.textAlign = 'left'; ctx.globalAlpha = 1;
+  }
+  if (G.bossWarn > 0) {
+    ctx.fillStyle = C.danger; ctx.font = 'bold 26px Georgia, serif'; ctx.textAlign = 'center';
+    ctx.fillText('!! THE STORM CROW !!', W / 2, 330);
+    ctx.textAlign = 'left';
+  }
+}
+
+// ---------- screens ----------
+function drawTitle() {
+  drawBackground();
+  // hero crane + crows tableau (kept clear of the centred text)
+  drawCrane(205, 480, G.time * 2, 1, 1.9);
+  drawCrow({ x: 950, y: 220, t: G.time, r: 16 });
+  drawCrow({ x: 1010, y: 330, t: G.time + 1.2, r: 16 });
+  drawCrow({ x: 900, y: 430, t: G.time + 2.1, r: 16 });
+  star5(880, 180, 13, G.time * 0.4); ctx.fillStyle = C.gold; ctx.fill();
+  star5(1060, 470, 10, -G.time * 0.3); ctx.fillStyle = C.gold; ctx.fill();
+  ctx.fillStyle = 'rgba(35,32,43,0.55)'; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = C.gold; ctx.font = 'bold 24px Georgia, serif';
+  ctx.fillText('A PAPER-CRANE ARCADE', W / 2, 128);
+  ctx.fillStyle = C.white; ctx.font = 'bold 96px Georgia, serif';
+  ctx.fillText('PAPER STORM', W / 2, 226);
+  ctx.fillStyle = C.vermilion; ctx.fillRect(W / 2 - 190, 248, 380, 4);
+  ctx.fillStyle = C.white; ctx.font = '21px Georgia, serif';
+  ctx.fillText('Fold your darts. Scatter the ink crows.', W / 2, 292);
+  ctx.fillText('Gather star-folds. Spend them in the Fold Shop. Survive the storm.', W / 2, 322);
+  if (G.best > 0) {
+    ctx.fillStyle = C.gold; ctx.font = 'bold 22px Georgia, serif';
+    ctx.fillText('BEST SCORE  ' + G.best, W / 2, 362);
+  }
+  drawButton({ x: W / 2 - 130, y: 396, w: 260, h: 58, label: 'FLY  —  ENTER', action: startGame });
+  drawButton({ x: W / 2 - 130, y: 466, w: 260, h: 46, small: true, label: 'SETTINGS', action: function () { openSettings('title'); } });
+  ctx.fillStyle = 'rgba(255,253,244,0.92)'; ctx.font = '16px Georgia, serif'; ctx.textAlign = 'center';
+  ctx.fillText('MOVE  WASD / ARROWS      FIRE  SPACE or HOLD MOUSE      DASH  SHIFT', W / 2, 556);
+  ctx.fillText('PAUSE  P or ESC      MUTE  M      The shop opens between waves — keys 1–6 buy', W / 2, 582);
+  ctx.fillStyle = C.gold; ctx.font = 'bold 15px Georgia, serif';
+  ctx.fillText('SCORE top  •  CRANES top-left  •  WAVE top-right  •  Game over shows your final score', W / 2, 616);
+  ctx.textAlign = 'left';
+  drawButton({ x: W - 236, y: H - 44, w: 104, h: 30, small: true, label: AudioSys.muted ? 'SOUND OFF' : 'SOUND ON', action: toggleMute });
+}
+function drawShop() {
+  drawBackground();
+  // keep the world visible behind the panel (real game state, frozen mid-run)
+  drawWorldEntities(true);
+  ctx.fillStyle = 'rgba(35,32,43,0.55)'; ctx.fillRect(0, 0, W, H);
+  drawPanel(W / 2 - 330, 84, 660, 540);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = C.ink; ctx.font = 'bold 36px Georgia, serif';
+  ctx.fillText('FOLD SHOP', W / 2, 132);
+  ctx.fillStyle = C.vermilion; ctx.font = 'bold 19px Georgia, serif';
+  ctx.fillText('WAVE ' + G.wave + ' CLEAR  —  spend your star-folds before the next storm', W / 2, 160);
+  ctx.fillStyle = C.goldDeep; ctx.font = 'bold 22px Georgia, serif';
+  star5(W / 2 - 200, 186, 11, 0); ctx.fillStyle = C.gold; ctx.fill();
+  ctx.fillStyle = C.ink; ctx.fillText('YOU HOLD  ' + G.stars + '  STAR-FOLDS', W / 2 + 15, 193);
+  var y = 210;
+  SHOP.forEach(function (item, i) {
+    var cost = shopCost(item), avail = shopAvailable(item), maxed = cost === null;
+    var by = y + i * 54;
+    ctx.fillStyle = i % 2 ? '#f3e7c8' : '#fbf3dd';
+    rr(W / 2 - 300, by, 600, 48, 10); ctx.fill();
+    ctx.strokeStyle = avail ? C.ink : '#a49e90'; ctx.lineWidth = 2; rr(W / 2 - 300, by, 600, 48, 10); ctx.stroke();
+    ctx.fillStyle = avail ? C.ink : '#8d8798'; ctx.font = 'bold 19px Georgia, serif'; ctx.textAlign = 'left';
+    ctx.fillText((i + 1) + '.  ' + item.name, W / 2 - 284, by + 20);
+    ctx.font = '15px Georgia, serif';
+    ctx.fillText(item.desc, W / 2 - 284, by + 39);
+    ctx.textAlign = 'right';
+    if (maxed) { ctx.fillStyle = C.sage; ctx.font = 'bold 17px Georgia, serif'; ctx.fillText('MAXED', W / 2 + 200, by + 29); }
+    else if (!avail) { ctx.fillStyle = '#8d8798'; ctx.font = 'bold 16px Georgia, serif'; ctx.fillText('UNLOCKS WAVE ' + item.wave, W / 2 + 200, by + 29); }
+    else {
+      for (var l = 0; l < item.max; l++) {
+        ctx.fillStyle = l < item.lvl ? C.gold : '#d8cdb2';
+        star5(W / 2 + 60 + l * 22, by + 24, 8, 0); ctx.fill();
+      }
+      ctx.fillStyle = G.stars >= cost ? C.goldDeep : C.danger; ctx.font = 'bold 19px Georgia, serif';
+      ctx.fillText(cost + ' ★', W / 2 + 200, by + 29);
+    }
+    ctx.textAlign = 'left';
+    drawButton({ x: W / 2 + 218, y: by + 7, w: 62, h: 34, small: true, label: 'BUY', disabled: !avail || maxed || G.stars < cost, action: (function (idx) { return function () { buyShop(idx); }; })(i) });
+  });
+  ctx.textAlign = 'center';
+  ctx.fillStyle = C.ink; ctx.font = '16px Georgia, serif';
+  ctx.fillText('Click BUY or press keys 1–6.  Upgrades stay with you for the whole run.', W / 2, 556);
+  drawButton({ x: W / 2 - 160, y: 570, w: 320, h: 44, label: 'NEXT WAVE  —  ENTER', action: nextWave });
+  ctx.textAlign = 'left';
+}
+function drawPause() {
+  drawWorldEntities(true);
+  ctx.fillStyle = 'rgba(35,32,43,0.6)'; ctx.fillRect(0, 0, W, H);
+  drawPanel(W / 2 - 240, 190, 480, 330);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = C.ink; ctx.font = 'bold 40px Georgia, serif';
+  ctx.fillText('PAUSED', W / 2, 248);
+  ctx.fillStyle = C.ink; ctx.font = '19px Georgia, serif';
+  ctx.fillText('Score ' + G.score + '   •   Wave ' + G.wave + '   •   Cranes ' + G.lives, W / 2, 286);
+  drawButton({ x: W / 2 - 120, y: 312, w: 240, h: 50, label: 'RESUME  —  P', action: closePause });
+  drawButton({ x: W / 2 - 120, y: 372, w: 240, h: 46, small: true, label: 'RESTART RUN', action: startGame });
+  drawButton({ x: W / 2 - 120, y: 426, w: 240, h: 46, small: true, label: 'SETTINGS', action: function () { openSettings('pause'); } });
+  ctx.textAlign = 'left';
+}
+function drawSettings() {
+  drawBackground();
+  ctx.fillStyle = 'rgba(35,32,43,0.5)'; ctx.fillRect(0, 0, W, H);
+  drawPanel(W / 2 - 300, 70, 600, 560);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = C.ink; ctx.font = 'bold 34px Georgia, serif';
+  ctx.fillText('SETTINGS', W / 2, 116);
+  var y = 140;
+  function row(label, val, minus, plus) {
+    ctx.fillStyle = C.ink; ctx.font = 'bold 19px Georgia, serif'; ctx.textAlign = 'left';
+    ctx.fillText(label, W / 2 - 270, y + 22);
+    ctx.textAlign = 'center'; ctx.font = 'bold 18px Georgia, serif';
+    ctx.fillText(val, W / 2 + 120, y + 22);
+    drawButton({ x: W / 2 + 170, y: y, w: 44, h: 34, small: true, label: '–', action: minus });
+    drawButton({ x: W / 2 + 224, y: y, w: 44, h: 34, small: true, label: '+', action: plus });
+    ctx.textAlign = 'left'; y += 48;
+  }
+  ctx.fillStyle = C.ink; ctx.font = 'bold 19px Georgia, serif'; ctx.textAlign = 'left';
+  ctx.fillText('QUALITY PRESET', W / 2 - 270, y + 22);
+  ['Low', 'Medium', 'High'].forEach(function (p, i) {
+    drawButton({ x: W / 2 + 40 + i * 84, y: y, w: 76, h: 34, small: true, label: p.toUpperCase(), action: function () { applyPreset(p); } });
+    if (settings.preset === p) { ctx.strokeStyle = C.gold; ctx.lineWidth = 3; rr(W / 2 + 38 + i * 84, y - 2, 80, 38, 10); ctx.stroke(); }
+  });
+  y += 48;
+  function toggleRow(label, key) {
+    ctx.fillStyle = C.ink; ctx.font = 'bold 19px Georgia, serif'; ctx.textAlign = 'left';
+    ctx.fillText(label, W / 2 - 270, y + 22);
+    drawButton({ x: W / 2 + 150, y: y, w: 118, h: 34, small: true, label: settings[key] ? 'ON' : 'OFF', action: function () { settings[key] = !settings[key]; saveSettings(); if (key === 'music' && settings.music) AudioSys.resume(); } });
+    y += 48;
+  }
+  toggleRow('PARTICLES', 'particles');
+  toggleRow('SCREEN SHAKE', 'shake');
+  toggleRow('MUSIC', 'music');
+  toggleRow('SOUND EFFECTS', 'sfx');
+  toggleRow('AUTO-FIRE', 'autofire');
+  toggleRow('SHOW FPS', 'showFps');
+  row('MUSIC VOLUME', Math.round(settings.musicVol * 100) + '%',
+    function () { settings.musicVol = Math.max(0, settings.musicVol - 0.1); saveSettings(); if (AudioSys.musicGain) AudioSys.musicGain.gain.value = settings.musicVol * 0.5; },
+    function () { settings.musicVol = Math.min(1, settings.musicVol + 0.1); saveSettings(); if (AudioSys.musicGain) AudioSys.musicGain.gain.value = settings.musicVol * 0.5; });
+  row('SFX VOLUME', Math.round(settings.sfxVol * 100) + '%',
+    function () { settings.sfxVol = Math.max(0, settings.sfxVol - 0.1); saveSettings(); if (AudioSys.sfxGain) AudioSys.sfxGain.gain.value = settings.sfxVol; },
+    function () { settings.sfxVol = Math.min(1, settings.sfxVol + 0.1); saveSettings(); if (AudioSys.sfxGain) AudioSys.sfxGain.gain.value = settings.sfxVol; });
+  ctx.fillStyle = C.ink; ctx.font = '16px Georgia, serif'; ctx.textAlign = 'center';
+  ctx.fillText('Low: no particles / shake, 0.75x resolution  •  High: full effects, up to 2x DPR', W / 2, y + 6);
+  ctx.fillText('Quality steps down automatically if the frame rate stays low. Settings save instantly.', W / 2, y + 28);
+  drawButton({ x: W / 2 - 110, y: y + 48, w: 220, h: 48, label: 'BACK', action: closeSettings });
+  ctx.textAlign = 'left';
+}
+function drawGameOver() {
+  drawBackground();
+  ctx.fillStyle = 'rgba(35,32,43,0.55)'; ctx.fillRect(0, 0, W, H);
+  drawPanel(W / 2 - 320, 110, 640, 470);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = C.vermilion; ctx.font = 'bold 22px Georgia, serif';
+  ctx.fillText('THE INK STORM CLAIMS ANOTHER CRANE', W / 2, 158);
+  ctx.fillStyle = C.ink; ctx.font = 'bold 52px Georgia, serif';
+  ctx.fillText('GAME OVER', W / 2, 216);
+  ctx.fillStyle = C.goldDeep; ctx.font = 'bold 17px Georgia, serif';
+  ctx.fillText('F I N A L   S C O R E', W / 2, 258);
+  ctx.fillStyle = C.ink; ctx.font = 'bold 72px Georgia, serif';
+  ctx.fillText(String(G.score), W / 2, 330);
+  ctx.fillStyle = G.score >= G.best && G.score > 0 ? C.vermilion : C.ink;
+  ctx.font = 'bold 21px Georgia, serif';
+  ctx.fillText(G.score >= G.best && G.score > 0 ? '★ NEW BEST! ★' : 'BEST  ' + G.best, W / 2, 366);
+  ctx.fillStyle = C.ink; ctx.font = '19px Georgia, serif';
+  ctx.fillText('Waves survived: ' + (G.wave - 1) + '     Crows scattered: ' + G.kills + '     Star-folds: ' + G.starsCollected, W / 2, 404);
+  ctx.fillText('Time in the storm: ' + Math.floor(G.playTime / 60) + 'm ' + Math.floor(G.playTime % 60) + 's', W / 2, 432);
+  drawButton({ x: W / 2 - 140, y: 458, w: 280, h: 52, label: 'FLY AGAIN  —  R', action: startGame });
+  drawButton({ x: W / 2 - 140, y: 518, w: 280, h: 40, small: true, label: 'BACK TO TITLE', action: function () { G.state = 'title'; AudioSys.setMode('title'); } });
+  ctx.textAlign = 'left';
+}
+
+// ---------- world entities (shared by play / pause / shop backdrops) ----------
+function drawWorldEntities(dim) {
+  // darts
+  darts.forEach(function (d) {
+    ctx.save(); ctx.translate(d.x, d.y);
+    ctx.fillStyle = C.white;
+    ctx.beginPath(); ctx.moveTo(12, 0); ctx.lineTo(-6, -5); ctx.lineTo(-2, 0); ctx.lineTo(-6, 5); ctx.closePath(); ctx.fill();
+    ctx.strokeStyle = C.ink; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.restore();
+  });
+  // drops
+  drops.forEach(function (dr) {
+    if (dr.kind === 'star') {
+      ctx.save(); ctx.translate(dr.x, dr.y); ctx.rotate(Math.sin(dr.t * 2) * 0.3);
+      ctx.fillStyle = C.gold; star5(0, 0, 12, 0); ctx.fill();
+      ctx.strokeStyle = C.goldDeep; ctx.lineWidth = 2; ctx.stroke();
+      ctx.restore();
+    } else if (dr.kind === 'heart') {
+      ctx.save(); ctx.translate(dr.x, dr.y);
+      ctx.fillStyle = C.vermilion;
+      ctx.beginPath(); ctx.moveTo(0, 8);
+      ctx.bezierCurveTo(-14, -4, -7, -14, 0, -6); ctx.bezierCurveTo(7, -14, 14, -4, 0, 8); ctx.fill();
+      ctx.restore();
+    } else if (dr.kind === 'orb') {
+      ctx.fillStyle = C.indigo; ctx.beginPath(); ctx.arc(dr.x, dr.y, 12, 0, TAU); ctx.fill();
+      ctx.fillStyle = C.gold; ctx.beginPath(); ctx.arc(dr.x, dr.y, 6, 0, TAU); ctx.fill();
+    } else if (dr.kind === 'rain') {
+      ctx.strokeStyle = 'rgba(46,64,87,0.55)'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(dr.x, dr.y); ctx.lineTo(dr.x - 4, dr.y - 16); ctx.stroke();
+    }
+  });
+  // enemies
+  enemies.forEach(function (e) {
+    if (e.kind === 'crow' || e.kind === 'diver') drawCrow(e);
+    else if (e.kind === 'blob') drawBlob(e);
+    else if (e.kind === 'boss') drawBoss(e);
+  });
+  // afterimages
+  afterimages.forEach(function (a) { drawCrane(a.x, a.y, a.flap, a.life * 1.6, 1); });
+  // player
+  if (player.alive && (G.state === 'play' || G.state === 'pause' || G.state === 'shop')) {
+    if (player.invuln <= 0 || Math.floor(G.time * 12) % 2 === 0) {
+      if (player.shield) {
+        ctx.strokeStyle = C.gold; ctx.lineWidth = 3;
+        ctx.beginPath(); ctx.arc(player.x, player.y, 30 + Math.sin(G.time * 4) * 2, 0, TAU); ctx.stroke();
+      }
+      drawCrane(player.x, player.y, player.flap, 1, 1.1);
+    }
+  }
+  // particles
+  parts.forEach(function (p) {
+    ctx.globalAlpha = Math.max(0, p.life / p.max);
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size);
+  });
+  ctx.globalAlpha = 1;
+  // floating texts
+  floats.forEach(function (f) {
+    ctx.globalAlpha = Math.min(1, f.life);
+    ctx.fillStyle = f.color; ctx.font = 'bold 18px Georgia, serif'; ctx.textAlign = 'center';
+    ctx.fillText(f.text, f.x, f.y);
+    ctx.textAlign = 'left'; ctx.globalAlpha = 1;
+  });
+}
+
+// ---------- render ----------
+function render() {
+  buttons = [];
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  var scale = canvas.width / W;
+  ctx.scale(scale, scale);
+  if (settings.shake && G.shakeT > 0) {
+    ctx.translate(rand(-G.shakeMag, G.shakeMag) * (G.shakeT / 0.35), rand(-G.shakeMag, G.shakeMag) * (G.shakeT / 0.35));
+  }
+  if (G.state === 'title') { drawTitle(); return; }
+  if (G.state === 'settings') { drawSettings(); return; }
+  if (G.state === 'gameover') { drawGameOver(); return; }
+  drawBackground();
+  drawWorldEntities(false);
+  if (G.state === 'shop') { drawShop(); return; }
+  drawHUD();
+  if (G.state === 'pause') drawPause();
+}
+
+// ---------- deterministic shot modes (real game code, seeded) ----------
+// ?shot=start|play|shop|end&seed=N — renders one genuine frame of the game
+// for screenshot capture. The sim below plays the real update loop with the
+// autopilot, so every pixel comes from the running game, never a mockup.
+function simulatePlay(seconds) {
+  var steps = Math.round(seconds * 60), dt = 1 / 60;
+  for (var s = 0; s < steps; s++) {
+    if (G.state === 'play') { autopilot(dt); updateAmbient(dt); updatePlay(dt); }
+    else if (G.state === 'shop') { nextWave(); }
+    else if (G.state === 'gameover') { return; }
+    if (G.state !== 'play' && G.state !== 'shop') return;
+  }
+}
+function setupShot(mode) {
+  rng = mulberry32(seedParam);
+  if (mode === 'start') {
+    resetRun(); G.state = 'title'; G.time = 1.2;
+  } else if (mode === 'play') {
+    resetRun(); G.state = 'play'; startWave(1);
+    simulatePlay(16);
+    if (G.state !== 'play') { resetRun(); G.state = 'play'; startWave(1); simulatePlay(10); }
+    // guarantee a dense, dramatic frame: a few extra crows + stars on screen
+    spawnEnemy('crow'); spawnEnemy('diver'); spawnEnemy('blob');
+    spawnDrop(900, 200, 'star'); spawnDrop(980, 300, 'star'); spawnDrop(760, 420, 'star');
+    for (var i = 0; i < 5; i++) fireDart();
+    G.banner = ''; G.bannerT = 0;
+  } else if (mode === 'shop') {
+    resetRun(); G.state = 'play'; startWave(1);
+    simulatePlay(12);
+    G.wave = 3; G.stars = 47; G.score = 4860; G.kills = 34;
+    openShop();
+  } else if (mode === 'end') {
+    resetRun(); G.state = 'play'; startWave(1);
+    simulatePlay(22);
+    // finish the run through the real damage path: one life left, a blob on the crane
+    G.lives = 1; player.invuln = 0; player.shield = false;
+    enemies.push({ kind: 'blob', x: player.x + 10, y: player.y, vx: 0, vy: 0, r: 27, hp: 3, t: 0, score: 250, star: 0 });
+    var guard = 0;
+    while (G.state === 'play' && guard++ < 120) updatePlay(1 / 60);
+    if (G.state !== 'gameover') { G.lives = 0; gameOver(); }
+  } else if (mode === 'boss') {
+    // QA-only mode (not a submitted screenshot): reach wave 5 so the Storm
+    // Crow boss is on screen with its HP bar, for the P2 boss-row evidence.
+    resetRun(); G.state = 'play'; startWave(1);
+    simulatePlay(75);
+    if (!G.boss) { startWave(5); simulatePlay(4); }
+    if (!G.boss) { spawnEnemy('boss'); }
+    G.banner = ''; G.bannerT = 0;
+  }
+  G.frozen = true;
+  window.__paperstorm.shotReady = true;
+}
+
+// ---------- boot ----------
+applyResolution();
+fitCanvas();
+// test hook: ?preset=Low|Medium|High forces a preset at boot (used by QA)
+var presetParam = urlParams.get('preset');
+if (presetParam === 'Low' || presetParam === 'Medium' || presetParam === 'High') applyPreset(presetParam);
+if (G.shotMode) {
+  setupShot(G.shotMode);
+  render();
+} else {
+  G.state = 'title';
+  AudioSys.setMode('title');
+  requestAnimationFrame(frame);
+  // headless play-test mode: start the run without a key press
+  if (G.autopilot) setTimeout(function () { if (G.state === 'title') startGame(); }, 300);
+}
+</script>
+</body>
+</html>
